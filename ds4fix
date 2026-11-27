@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import evdev
+from evdev import UInput, ecodes
+
+DIR_CONFIG = Path.home() / ".config" / "ds4fix"
+CAMINHO_CONFIG = DIR_CONFIG / "config.json"
+CAMINHO_ENV = Path.home() / ".config" / "environment.d" / "50-ds4fix.conf"
+CAMINHO_SERVICO = Path.home() / ".config" / "systemd" / "user" / "ds4fix.service"
+
+
+def carregar_config():
+    if not CAMINHO_CONFIG.exists():
+        return None
+    with CAMINHO_CONFIG.open() as f:
+        return json.load(f)
+
+
+def salvar_config(config):
+    DIR_CONFIG.mkdir(parents=True, exist_ok=True)
+    with CAMINHO_CONFIG.open("w") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+
+
+def iterar_dispositivos():
+    for caminho in sorted(evdev.list_devices()):
+        dispositivo = evdev.InputDevice(caminho)
+        capacidades = dispositivo.capabilities(absinfo=True)
+        itens_abs = capacidades.get(ecodes.EV_ABS, [])
+        codigos = {codigo for codigo, _ in itens_abs}
+        if ecodes.ABS_X in codigos and ecodes.ABS_Y in codigos:
+            yield dispositivo, capacidades
+
+
+def buscar_dispositivo(vendor, product):
+    for dispositivo, capacidades in iterar_dispositivos():
+        if dispositivo.info.vendor == vendor and dispositivo.info.product == product:
+            return dispositivo, capacidades
+    return None, None
+
+
+def nome_eixo(codigo):
+    return ecodes.ABS.get(codigo, str(codigo))
+
+
+def e_chapeu(info):
+    return info.min == -1 and info.max == 1
+
+
+def e_gatilho(info):
+    centro = (info.min + info.max) // 2
+    alcance = info.max - info.min
+    if alcance <= 0:
+        return True
+    return abs(centro - info.min) < alcance * 0.35 or abs(centro - info.max) < alcance * 0.35
+
+
+def amostrar_dispositivo(dispositivo, capacidades, duracao=3.0):
+    itens_abs = capacidades.get(ecodes.EV_ABS, [])
+    valores = {codigo: info.value for codigo, info in itens_abs}
+    seletor = selectors.DefaultSelector()
+    seletor.register(dispositivo, selectors.EVENT_READ)
+    fim = time.monotonic() + duracao
+    try:
+        while True:
+            timeout = fim - time.monotonic()
+            if timeout <= 0:
+                break
+            for chave, _ in seletor.select(timeout=timeout):
+                for evento in chave.fileobj.read():
+                    if evento.type == ecodes.EV_ABS:
+                        valores[evento.code] = evento.value
+    finally:
+        seletor.unregister(dispositivo)
+    return valores
+
+
+def montar_caps_uinput(capacidades):
+    permitidos = {ecodes.EV_KEY, ecodes.EV_ABS}
+    caps_uinput = {}
+    for tipo, valores in capacidades.items():
+        if tipo not in permitidos:
+            continue
+        if tipo == ecodes.EV_ABS:
+            saneados = []
+            for codigo, info in valores:
+                alcance = max(0, info.max - info.min)
+                flat = max(0, min(info.flat, alcance))
+                fuzz = max(0, min(info.fuzz, alcance))
+                valor = min(max(info.value, info.min), info.max)
+                saneados.append((codigo, evdev.AbsInfo(value=valor, min=info.min, max=info.max, fuzz=fuzz, flat=flat, resolution=info.resolution)))
+            caps_uinput[tipo] = saneados
+        else:
+            caps_uinput[tipo] = valores
+    return caps_uinput, permitidos
+
+
+def cmd_detect(_args):
+    encontrados = list(iterar_dispositivos())
+    if not encontrados:
+        print("nenhum controle compatível encontrado")
+        return 1
+    dispositivo, capacidades = encontrados[0]
+    itens_abs = capacidades.get(ecodes.EV_ABS, [])
+    print(f"dispositivo: {dispositivo.name} ({dispositivo.info.vendor:04x}:{dispositivo.info.product:04x})")
+    print(f"no: {dispositivo.path}")
+    print()
+    print("amostrando por 3s, não toque no controle...")
+    print()
+    valores = amostrar_dispositivo(dispositivo, capacidades, 3.0)
+    linhas = []
+    drifts = {}
+    for codigo, info in itens_abs:
+        nome = nome_eixo(codigo)
+        valor = valores.get(codigo, info.value)
+        centro = (info.min + info.max) // 2
+        alcance = info.max - info.min
+        if e_chapeu(info):
+            linhas.append((nome, centro, valor, "-", "ok"))
+            continue
+        if e_gatilho(info):
+            linhas.append((nome, centro, valor, "-", "ok"))
+            continue
+        if alcance <= 0:
+            linhas.append((nome, centro, valor, "-", "ok"))
+            continue
+        if abs(valor - info.min) <= alcance * 0.15 or abs(valor - info.max) <= alcance * 0.15:
+            linhas.append((nome, centro, valor, "-", "ok"))
+            continue
+        desvio = abs(valor - centro)
+        porcentagem = desvio * 100 / (alcance / 2)
+        estado = "ok"
+        if desvio >= 10:
+            estado = "drift"
+            zona_morta = min(desvio, int(alcance / 2) - 1)
+            drifts[nome] = {"codigo": codigo, "deadzone": zona_morta, "desvio": desvio}
+        linhas.append((nome, centro, valor, f"{porcentagem:.1f}%", estado))
+    print(f"{'eixo':<8} {'centro':>6} {'repouso':>7} {'desvio':>7}  status")
+    for nome, centro, valor, desvio_txt, estado in linhas:
+        print(f"{nome:<8} {centro:>6} {valor:>7} {desvio_txt:>7}  {estado}")
+    print()
+    if not drifts:
+        print("nenhum drift detectado nos eixos analisados.")
+        print("nenhuma configuração salva.")
+        return 0
+    print("sugestão:")
+    for nome, d in drifts.items():
+        print(f"{nome} deadzone {d['deadzone']} (desvio {d['desvio']})")
+    print()
+    config = {
+        "device": {
+            "vendor": dispositivo.info.vendor,
+            "product": dispositivo.info.product,
+            "name": dispositivo.name,
+        },
+        "axes": {nome: d["deadzone"] for nome, d in drifts.items()},
+    }
+    salvar_config(config)
+    print(f"salvo em: {CAMINHO_CONFIG}")
+    return 0
+
+
+def cmd_run(_args):
+    config = carregar_config()
+    if not config:
+        print(f"config não encontrada: {CAMINHO_CONFIG}")
+        print("execute: ds4fix detect")
+        return 1
+    vendor = config["device"]["vendor"]
+    product = config["device"]["product"]
+    dispositivo, capacidades = buscar_dispositivo(vendor, product)
+    if not dispositivo:
+        print(f"dispositivo não encontrado: {vendor:04x}:{product:04x}")
+        return 1
+    eixos_cfg = config.get("axes", {})
+    itens_abs = capacidades.get(ecodes.EV_ABS, [])
+    mapa_eixos = {}
+    for codigo, info in itens_abs:
+        nome = nome_eixo(codigo)
+        if nome in eixos_cfg:
+            mapa_eixos[codigo] = (info, int(eixos_cfg[nome]))
+    print(f"config: {CAMINHO_CONFIG}")
+    print(f"dispositivo: {dispositivo.name} ({vendor:04x}:{product:04x})")
+    for nome, zona_morta in eixos_cfg.items():
+        print(f"filtro: {nome} deadzone {zona_morta}")
+    print()
+    caps_uinput, permitidos = montar_caps_uinput(capacidades)
+    try:
+        ui = UInput(
+            caps_uinput,
+            name=dispositivo.name,
+            vendor=dispositivo.info.vendor,
+            product=dispositivo.info.product,
+            version=dispositivo.info.version,
+            bustype=dispositivo.info.bustype,
+        )
+    except Exception as e:
+        print(f"falha ao criar uinput: {e}")
+        return 1
+    try:
+        dispositivo.grab()
+    except Exception as e:
+        ui.close()
+        print(f"falha ao capturar dispositivo: {e}")
+        return 1
+    print(f"controle virtual ativo em {ui.device.path}")
+    print("rodando, Ctrl+C para parar")
+    seletor = selectors.DefaultSelector()
+    seletor.register(dispositivo, selectors.EVENT_READ)
+    rodando = True
+
+    def parar(*_):
+        nonlocal rodando
+        rodando = False
+
+    signal.signal(signal.SIGINT, parar)
+    signal.signal(signal.SIGTERM, parar)
+    try:
+        while rodando:
+            for chave, _ in seletor.select(timeout=0.5):
+                for evento in chave.fileobj.read():
+                    if evento.type not in permitidos and evento.type != ecodes.EV_SYN:
+                        continue
+                    if evento.type == ecodes.EV_ABS and evento.code in mapa_eixos:
+                        info, zona_morta = mapa_eixos[evento.code]
+                        centro = (info.min + info.max) // 2
+                        valor = evento.value
+                        if abs(valor - centro) <= zona_morta:
+                            valor = centro
+                        ui.write(evento.type, evento.code, valor)
+                    else:
+                        ui.write(evento.type, evento.code, evento.value)
+    finally:
+        try:
+            seletor.unregister(dispositivo)
+        except Exception:
+            pass
+        try:
+            dispositivo.ungrab()
+        except Exception:
+            pass
+        ui.close()
+        print("parado, controle físico liberado")
+    return 0
+
+
+def conteudo_serviço():
+    executavel = os.path.realpath(__file__)
+    return f"""[Unit]
+Description=ds4fix deadzone filter
+After=default.target
+
+[Service]
+ExecStart=/usr/bin/python3 {executavel} run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def cmd_apply(_args):
+    config = carregar_config()
+    if not config:
+        print(f"config não encontrada: {CAMINHO_CONFIG}")
+        print("execute: ds4fix detect")
+        return 1
+    print(f"config: {CAMINHO_CONFIG}")
+    CAMINHO_ENV.parent.mkdir(parents=True, exist_ok=True)
+    CAMINHO_ENV.write_text("SDL_JOYSTICK_HIDAPI_PS4=0\n")
+    print(f"escrito: {CAMINHO_ENV}")
+    CAMINHO_SERVICO.parent.mkdir(parents=True, exist_ok=True)
+    CAMINHO_SERVICO.write_text(conteudo_serviço())
+    print(f"escrito: {CAMINHO_SERVICO}")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "ds4fix.service"], check=False)
+    print("serviço: habilitado e iniciado")
+    print("obs: logout/login pode ser necessário para a variável de ambiente valer na sessão gráfica")
+    return 0
+
+
+def cmd_remove(_args):
+    subprocess.run(["systemctl", "--user", "disable", "--now", "ds4fix.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if CAMINHO_SERVICO.exists():
+        CAMINHO_SERVICO.unlink()
+        print(f"removido: {CAMINHO_SERVICO}")
+    else:
+        print(f"ausente: {CAMINHO_SERVICO}")
+    if CAMINHO_ENV.exists():
+        CAMINHO_ENV.unlink()
+        print(f"removido: {CAMINHO_ENV}")
+    else:
+        print(f"ausente: {CAMINHO_ENV}")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    if CAMINHO_CONFIG.exists():
+        print(f"config mantida: {CAMINHO_CONFIG}")
+    else:
+        print("config: não encontrada")
+    return 0
+
+
+def cmd_status(_args):
+    config = carregar_config()
+    if config:
+        print(f"config: {CAMINHO_CONFIG}")
+        d = config.get("device", {})
+        print(f"  dispositivo: {d.get('vendor', 0):04x}:{d.get('product', 0):04x}")
+        for nome, zona_morta in config.get("axes", {}).items():
+            print(f"  {nome} deadzone {zona_morta}")
+    else:
+        print("config: não encontrada")
+    if CAMINHO_SERVICO.exists():
+        r = subprocess.run(["systemctl", "--user", "is-active", "ds4fix.service"], capture_output=True, text=True)
+        estado = r.stdout.strip() or "desconhecido"
+        print(f"serviço: {estado} (ds4fix.service)")
+    else:
+        print("serviço: não instalado")
+    proc = subprocess.run(["pgrep", "-af", "ds4fix.*run"], capture_output=True, text=True)
+    linhas = [l for l in proc.stdout.splitlines() if "pgrep" not in l and str(os.getpid()) not in l.split()[:1]]
+    if linhas:
+        print(f"processo: {linhas[0]}")
+    else:
+        print("processo: não encontrado")
+    if CAMINHO_ENV.exists():
+        print(f"env: SDL_JOYSTICK_HIDAPI_PS4=0 em {CAMINHO_ENV}")
+    else:
+        print("env: não configurada")
+    return 0
+
+
+def criar_parser():
+    parser = argparse.ArgumentParser(prog="ds4fix", add_help=True)
+    sub = parser.add_subparsers(dest="comando")
+    sub.add_parser("detect", add_help=False)
+    sub.add_parser("run", add_help=False)
+    sub.add_parser("apply", add_help=False)
+    sub.add_parser("status", add_help=False)
+    sub.add_parser("remove", add_help=False)
+    return parser
+
+
+def main():
+    parser = criar_parser()
+    args = parser.parse_args()
+    if not args.comando:
+        print("detect   detecta drift e salva configuração")
+        print("run      inicia o filtro em primeiro plano")
+        print("apply    instala persistência (systemd user service + env)")
+        print("status   mostra estado atual")
+        print("remove   remove persistência instalada")
+        return 0
+    comandos = {
+        "detect": cmd_detect,
+        "run": cmd_run,
+        "apply": cmd_apply,
+        "status": cmd_status,
+        "remove": cmd_remove,
+    }
+    return comandos[args.comando](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
